@@ -7,5 +7,5 @@ services:
     envVars:
       - { key: RPC_URL, value: "https://eth-rpc-testnet.polkadot.io/" }
       - { key: CHAIN_ID, value: "420420417" }
-      - { key: INTENT_REGISTRY_ADDRESS, sync: false }
+      - { key: INTENT_REGISTRY_ADDRESS, value: "0x859b97dDdf829d06fa4A8aED68ae1A71ebB4BC6b" }
       - { key: SOLVER_PRIVATE_KEY, sync: false }

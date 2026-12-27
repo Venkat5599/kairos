@@ -15,7 +15,7 @@ async function main() {
   if (actual !== chainId) throw new Error(`RPC_URL serves chain ${actual}, not ${chainId}`);
   const wallet = new Wallet(need('SOLVER_PRIVATE_KEY'), provider);
   const solver = new Solver(provider, wallet, need('INTENT_REGISTRY_ADDRESS'), {
-    minProfit: parseEther(process.env.SOLVER_MIN_PROFIT ?? '0.005'),
+    minProfit: parseEther(process.env.SOLVER_MIN_PROFIT ?? '0.05'),
     maxPayment: parseEther(process.env.SOLVER_MAX_PAYMENT ?? '1'),
     minSecondsLeft: BigInt(process.env.SOLVER_MIN_SECONDS_LEFT ?? '120'),
   });

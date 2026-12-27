@@ -12,7 +12,7 @@ import { useStore } from "@/lib/store";
 import { useWallet } from "@/lib/wallet";
 
 const HOURS = [["1", "1 hour"], ["24", "1 day"], ["168", "1 week"]] as const;
-const TIP = parseEther("0.01");
+const TIP = parseEther("0.1"); // a solver spends about 0.04 PAS on gas per intent
 
 export function NewPage() {
   const { registry, solvers, refresh } = useStore();

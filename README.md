@@ -11,6 +11,16 @@ send 0.01 PAS to 0x6cc55F248DB629A8578722A5F1E10871F3Ae165B
 3. The solver completes it. One transaction pays the recipient and credits the reward, so an intent cannot be marked done without the payment.
 4. If the solver gives up or runs out of time, you get the reward back plus 0.1 PAS from its stake.
 
+## Live contract
+
+[`0x859b97dDdf829d06fa4A8aED68ae1A71ebB4BC6b`](https://blockscout-testnet.polkadot.io/address/0x859b97dDdf829d06fa4A8aED68ae1A71ebB4BC6b) on Polkadot Hub TestNet (chain 420420417).
+
+| Path | Transaction |
+| --- | --- |
+| Paid and completed by the solver bot | [`0xa6eed049…`](https://blockscout-testnet.polkadot.io/tx/0xa6eed049c13c247962b093a2e091fb5b86f7fd4d1cbe5506d0e99e2cf0bf00db) |
+| Solver gave up, creator refunded with the penalty | [`0xa5f40046…`](https://blockscout-testnet.polkadot.io/tx/0xa5f40046e6d11aecdcc22c91563d6c447e929b638e2d3315176d11514736523a) |
+| Cancelled with a full refund | [`0x7461021c…`](https://blockscout-testnet.polkadot.io/tx/0x7461021cf7d4a7f422235cd63f7f203a552e17657448c5638286f2d1f02aa772) |
+
 ## Run it
 
 Node 22.18 or newer.
