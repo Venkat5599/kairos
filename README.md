@@ -2,6 +2,8 @@
 
 Write a payment in plain words, lock a reward, and a staked solver carries it out. Runs on Polkadot Hub TestNet with test PAS.
 
+**Live:** [kairos-intents.vercel.app](https://kairos-intents.vercel.app) ([console](https://kairos-intents.vercel.app/app/))
+
 ```
 send 0.01 PAS to 0x6cc55F248DB629A8578722A5F1E10871F3Ae165B
 ```
