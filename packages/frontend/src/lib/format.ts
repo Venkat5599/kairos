@@ -19,4 +19,4 @@ export function left(deadline: number, now: number): string {
   return `${Math.round(s / 86400)} days left`;
 }
 export const txUrl = (h: string) => `${EXPLORER}/tx/${h}`;
-export const addrUrl = (a: string) => `${EXPLORER}/address/${a}`;
+export const addrUrl = (a: string) => `${EXPLORER}/account/${a}`;

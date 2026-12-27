@@ -21,7 +21,7 @@ export const chain = defineChain({
   name: "Polkadot Hub TestNet",
   nativeCurrency: { name: "PAS", symbol: "PAS", decimals: 18 },
   rpcUrls: { default: { http: [RPC] } },
-  blockExplorers: { default: { name: "Blockscout", url: EXPLORER } },
+  blockExplorers: { default: { name: "Subscan", url: EXPLORER } },
   testnet: true,
 });
 export const client = createPublicClient({ chain, transport: http(RPC, { batch: true, retryCount: 4, retryDelay: 800 }) });
