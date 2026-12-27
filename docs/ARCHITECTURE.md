@@ -1,74 +1,32 @@
-# 🏗️ Kairos Architecture
-
-## System Overview
-
-Kairos is an intent-based execution layer for Polkadot that uses natural language to trigger cross-chain operations via XCM.
+# Architecture
 
 ```
-User → Frontend → Smart Contracts → Solver Bot → XCM Precompiles → Polkadot
+console ──createIntent──▶ IntentRegistry ◀──claim, pay, collect── solver (bot or console)
+                               │
+                               └──payment──▶ recipient
 ```
 
-## Core Components
+The console and the bot both read the registry over RPC. There is no server between them.
 
-### 1. Smart Contracts (Moonbase Alpha)
+## Life of an intent
 
-**IntentRegistry** (`0xA7D5e4F74C05905EAD28dCF3cBab0891de4258dB`)
-- Stores user intents
-- Manages intent lifecycle (Pending → Executing → Completed)
-- Handles solver registration and staking
+| State | Who moves it | What happens to the money |
+| --- | --- | --- |
+| Pending | creator, `createIntent` | The reward is locked. |
+| Cancelled | creator, `cancelIntent` | Full refund. Works any time before a claim. |
+| Executing | solver, `executeIntent` | Nothing yet. The deadline must not have passed. |
+| Completed | same solver, `completeIntent` | The solver's payment goes to the recipient and the reward is credited to the solver, in one transaction. |
+| Failed | same solver, `failIntent` | The creator gets the reward plus 0.1 PAS from the solver's stake. |
+| Failed | creator, `reclaimIntent` | Same refund, once the deadline plus 10 minutes has passed. |
 
-**IntentRouter** (`0x7E7d7D50353213c96aa1b6697c3e6407B4Df38AF`)
-- Routes intents to appropriate solvers
-- Validates execution paths
-- Manages rewards distribution
+An intent stores its payment as `abi.encode(address recipient, uint256 amount)`. The description is display text and is never executed.
 
-**XCMBridge** (`0xe84F4ad4c49813Ab6A1D1d84B6347587BB162234`)
-- Integrates with Moonbeam precompiles
-- Executes cross-chain transfers via Xtokens (`0x...0804`)
-- Enables remote staking/governance via XCM Transactor (`0x...0806`)
+## Rules worth knowing
 
-### 2. Frontend (Next.js)
+- A solver stakes at least 1 PAS and cannot withdraw it while it holds an unfinished claim.
+- If a creator is a contract that rejects a refund, the refund is credited and collected with `claimReward`.
+- Pausing stops new intents, claims and solvers. Refunds and claimed work continue.
 
-- Natural language input terminal
-- Real-time blockchain data display
-- Wallet integration (MetaMask, WalletConnect)
-- Live intent monitoring
+## Not supported
 
-### 3. Solver Bot (TypeScript)
-
-- Monitors pending intents
-- Parses natural language descriptions
-- Executes blockchain transactions
-- Claims rewards
-
-### 4. XCM Integration
-
-Uses real Moonbeam precompiles:
-- **Xtokens** (`0x0000000000000000000000000000000000000804`) - Cross-chain token transfers
-- **XCM Transactor** (`0x0000000000000000000000000000000000000806`) - Remote execution
-
-## Data Flow
-
-1. **User creates intent**: "Send 1 DOT to Polkadot"
-2. **Frontend parses**: Extracts amount, destination, chain
-3. **Contract stores**: Intent saved with reward
-4. **Solver detects**: Bot polls for pending intents
-5. **Solver executes**: Calls XCM precompile
-6. **XCM transfers**: Tokens move cross-chain
-7. **Solver claims**: Receives reward for execution
-
-## Security
-
-- ReentrancyGuard on all state-changing functions
-- Solver staking (1 DEV minimum)
-- Slashing for failed executions
-- Pausable in emergencies
-- Owner-only admin functions
-
-## Tech Stack
-
-- **Contracts**: Solidity 0.8.24, Foundry
-- **Frontend**: Next.js 14, TypeScript, Tailwind CSS
-- **Blockchain**: Moonbase Alpha (Testnet)
-- **Wallet**: wagmi, viem, RainbowKit
-- **Testing**: Forge (100+ tests)
+Bridging to other chains, staking, swaps and governance. An earlier bridge contract was removed because the network rejected every message it built.
