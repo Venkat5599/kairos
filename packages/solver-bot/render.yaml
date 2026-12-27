@@ -1,15 +1,11 @@
 services:
   - type: worker
     name: kairos-solver-bot
-    env: node
-    buildCommand: npm install
-    startCommand: npm run start:simple
+    runtime: node
+    buildCommand: npm install && npm run build
+    startCommand: npm start
     envVars:
-      - key: PRIVATE_KEY
-        sync: false
-      - key: RPC_URL
-        value: https://rpc.api.moonbase.moonbeam.network
-      - key: INTENT_REGISTRY_ADDRESS
-        value: 0xA7D5e4F74C05905EAD28dCF3cBab0891de4258dB
-      - key: CHAIN_ID
-        value: 1287
+      - { key: RPC_URL, value: "https://eth-rpc-testnet.polkadot.io/" }
+      - { key: CHAIN_ID, value: "420420417" }
+      - { key: INTENT_REGISTRY_ADDRESS, sync: false }
+      - { key: SOLVER_PRIVATE_KEY, sync: false }

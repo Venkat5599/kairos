@@ -1,20 +1,14 @@
-# Use Node.js 18 LTS
-FROM node:18-alpine
-
-# Set working directory
+FROM node:22-alpine AS build
 WORKDIR /app
+COPY package.json tsconfig.json ./
+RUN npm install
+COPY src ./src
+RUN npm run build && npm prune --omit=dev
 
-# Copy package files
-COPY package*.json ./
-
-# Install dependencies (use npm install instead of npm ci)
-RUN npm install --production=false
-
-# Copy source code
-COPY . .
-
-# Expose port (not really needed for worker, but good practice)
-EXPOSE 3000
-
-# Start the bot
-CMD ["npm", "run", "start:simple"]
+FROM node:22-alpine
+WORKDIR /app
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+USER node
+CMD ["node", "dist/index.js"]
