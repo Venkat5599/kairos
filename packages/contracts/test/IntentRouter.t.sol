@@ -78,12 +78,14 @@ contract IntentRouterTest is Test {
         assertEq(router.intentRegistry(), newRegistry);
     }
 
-    function testFailUpdateRegistryNotOwner() public {
+    function testUpdateRegistryNotOwnerReverts() public {
         vm.prank(user);
+        vm.expectRevert();
         router.updateRegistry(address(0x123));
     }
 
-    function testFailUpdateRegistryZeroAddress() public {
+    function testUpdateRegistryZeroAddressReverts() public {
+        vm.expectRevert("Invalid address");
         router.updateRegistry(address(0));
     }
 

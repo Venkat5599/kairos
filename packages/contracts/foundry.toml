@@ -21,10 +21,4 @@ bracket_spacing = true
 int_types = "long"
 
 [rpc_endpoints]
-polkadot_hub = "${POLKADOT_HUB_RPC_URL}"
-moonbase = "https://rpc.api.moonbase.moonbeam.network"
-moonbase_alt = "https://moonbeam-alpha.api.onfinality.io/public"
-
-[etherscan]
-polkadot_hub = { key = "${ETHERSCAN_API_KEY}" }
-moonbase = { key = "moonbase", url = "https://api-moonbase.moonscan.io/api" }
+polkadot_hub = "https://eth-rpc-testnet.polkadot.io/"

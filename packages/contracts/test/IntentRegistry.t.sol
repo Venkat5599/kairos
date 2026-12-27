@@ -1,384 +1,327 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Test, console2} from "forge-std/Test.sol";
+import {Test} from "forge-std/Test.sol";
 import {IntentRegistry} from "../src/IntentRegistry.sol";
+import {IIntent} from "../src/interfaces/IIntent.sol";
+import {ISolver} from "../src/interfaces/ISolver.sol";
+import {MockUSDC} from "../src/tokens/MockUSDC.sol";
+
+contract Rejector {
+    IntentRegistry immutable registry;
+    bool public open;
+
+    constructor(IntentRegistry r) { registry = r; }
+    function create(IIntent.IntentParams calldata p) external payable returns (bytes32) {
+        return registry.createIntent{value: msg.value}(p);
+    }
+    function collect() external { open = true; registry.claimReward(0); }
+    receive() external payable { require(open, "closed"); }
+}
+
+contract Reenterer {
+    IntentRegistry immutable registry;
+    bytes32 public id;
+    bool public blocked;
+
+    constructor(IntentRegistry r) { registry = r; }
+    function register() external payable { registry.registerSolver{value: msg.value}(); }
+    function run(bytes32 i) external payable {
+        id = i;
+        registry.executeIntent(i);
+        registry.completeIntent{value: msg.value}(i, "");
+    }
+    receive() external payable {
+        try registry.claimReward(0) { } catch { blocked = true; }
+    }
+}
 
 contract IntentRegistryTest is Test {
-    IntentRegistry public registry;
-    
-    address public owner = address(1);
-    address public user1 = address(2);
-    address public user2 = address(3);
-    address public solver1 = address(4);
-    address public solver2 = address(5);
-    
-    uint256 constant MIN_STAKE = 0.1 ether;
-    uint256 constant MIN_REWARD = 0.001 ether;
-    
-    event IntentCreated(
-        bytes32 indexed intentId,
-        address indexed creator,
-        string description,
-        uint256 reward
-    );
-    
-    event IntentClaimed(
-        bytes32 indexed intentId,
-        address indexed solver
-    );
-    
-    event IntentCompleted(
-        bytes32 indexed intentId,
-        address indexed solver,
-        bytes proof
-    );
-    
+    IntentRegistry registry;
+    address user = makeAddr("user");
+    address solver = makeAddr("solver");
+    address other = makeAddr("other");
+    address payable recipient = payable(makeAddr("recipient"));
+    uint256 constant PAY = 0.01 ether;
+    uint256 constant REWARD = 0.03 ether;
+
     function setUp() public {
-        vm.startPrank(owner);
         registry = new IntentRegistry();
-        vm.stopPrank();
-        
-        // Fund test accounts
-        vm.deal(user1, 10 ether);
-        vm.deal(user2, 10 ether);
-        vm.deal(solver1, 10 ether);
-        vm.deal(solver2, 10 ether);
+        vm.deal(user, 100 ether);
+        vm.deal(solver, 100 ether);
+        vm.deal(other, 100 ether);
     }
-    
-    // ============ Solver Registration Tests ============
-    
-    function testRegisterSolver() public {
-        vm.startPrank(solver1);
+
+    function _params(address to, uint256 amount, uint256 reward) internal view returns (IIntent.IntentParams memory) {
+        return IIntent.IntentParams("send 0.01 PAS", abi.encode(to, amount), reward, block.timestamp + 1 hours, address(0));
+    }
+
+    function _create() internal returns (bytes32) {
+        vm.prank(user);
+        return registry.createIntent{value: REWARD}(_params(recipient, PAY, REWARD));
+    }
+
+    function _register(address who) internal {
+        vm.prank(who);
         registry.registerSolver{value: 1 ether}();
-        vm.stopPrank();
-        
-        (bool isActive, uint256 stake, uint256 completed, bool isPaused) = 
-            registry.solvers(solver1);
-        
-        assertTrue(isActive);
-        assertEq(stake, 1 ether);
-        assertEq(completed, 0);
-        assertFalse(isPaused);
     }
-    
-    function testCannotRegisterWithInsufficientStake() public {
-        vm.startPrank(solver1);
+
+    function _claimed() internal returns (bytes32 id) {
+        id = _create();
+        _register(solver);
+        vm.prank(solver);
+        registry.executeIntent(id);
+    }
+
+    function _status(bytes32 id) internal view returns (IIntent.IntentStatus) {
+        return registry.getIntent(id).status;
+    }
+
+    function test_FullLifecycle() public {
+        bytes32 id = _claimed();
+        vm.prank(solver);
+        registry.completeIntent{value: PAY}(id, "");
+        assertEq(recipient.balance, PAY);
+        assertEq(registry.pendingRewards(solver), REWARD);
+        assertTrue(_status(id) == IIntent.IntentStatus.Completed);
+
+        uint256 before = solver.balance;
+        vm.startPrank(solver);
+        registry.claimReward(id);
+        registry.deregisterSolver();
+        vm.stopPrank();
+        assertEq(solver.balance - before, REWARD + 1 ether);
+        assertEq(address(registry).balance, 0);
+    }
+
+    function test_CompleteRequiresExactPayment() public {
+        bytes32 id = _claimed();
+        vm.startPrank(solver);
+        vm.expectRevert("Wrong payment amount");
+        registry.completeIntent(id, "fake hash");
+        vm.expectRevert("Wrong payment amount");
+        registry.completeIntent{value: PAY + 1}(id, "");
+    }
+
+    function test_OnlyAssignedSolverCompletesOrFails() public {
+        bytes32 id = _claimed();
+        _register(other);
+        vm.startPrank(other);
+        vm.expectRevert("Not the assigned solver");
+        registry.completeIntent{value: PAY}(id, "");
+        vm.expectRevert("Not the assigned solver");
+        registry.failIntent(id, "x");
+    }
+
+    function test_RepeatedCompletionsNeverPayMoreThanEscrow() public {
+        _register(solver);
+        for (uint256 i; i < 15; i++) {
+            bytes32 id = _create();
+            vm.startPrank(solver);
+            registry.executeIntent(id);
+            registry.completeIntent{value: PAY}(id, "");
+            vm.stopPrank();
+        }
+        assertEq(registry.pendingRewards(solver), 15 * REWARD);
+        assertEq(address(registry).balance, 15 * REWARD + 1 ether);
+    }
+
+    function test_FailRefundsCreatorWithPenalty() public {
+        bytes32 id = _claimed();
+        uint256 before = user.balance;
+        vm.prank(solver);
+        registry.failIntent(id, "no funds");
+        assertEq(user.balance - before, REWARD + 0.1 ether);
+        ISolver.SolverInfo memory s = registry.getSolverInfo(solver);
+        assertEq(s.stake, 0.9 ether);
+        assertEq(s.totalFailed, 1);
+        assertTrue(_status(id) == IIntent.IntentStatus.Failed);
+    }
+
+    function test_ReclaimOnlyAfterGrace() public {
+        bytes32 id = _claimed();
+        uint256 end = registry.getIntent(id).deadline + registry.GRACE_PERIOD();
+        vm.warp(end);
+        vm.prank(user);
+        vm.expectRevert("Solver still has time");
+        registry.reclaimIntent(id);
+
+        vm.warp(end + 1);
+        vm.prank(other);
+        vm.expectRevert("Not intent creator");
+        registry.reclaimIntent(id);
+
+        uint256 before = user.balance;
+        vm.prank(user);
+        registry.reclaimIntent(id);
+        assertEq(user.balance - before, REWARD + 0.1 ether);
+    }
+
+    function test_SolverCannotLeaveWithOpenClaim() public {
+        _claimed();
+        vm.prank(solver);
+        vm.expectRevert("Finish claimed intents first");
+        registry.deregisterSolver();
+    }
+
+    function test_SolverWithoutStakeCannotClaim() public {
+        _register(solver);
+        for (uint256 i; i < 10; i++) {
+            bytes32 id = _create();
+            vm.startPrank(solver);
+            registry.executeIntent(id);
+            registry.failIntent(id, "x");
+            vm.stopPrank();
+        }
+        bytes32 last = _create();
+        vm.prank(solver);
+        vm.expectRevert("Stake too low");
+        registry.executeIntent(last);
+    }
+
+    function test_CancelRefundsEvenWhilePausedAndExpired() public {
+        bytes32 id = _create();
+        registry.pause();
+        vm.warp(block.timestamp + 2 hours);
+        uint256 before = user.balance;
+        vm.prank(user);
+        registry.cancelIntent(id);
+        assertEq(user.balance - before, REWARD);
+        vm.prank(user);
+        vm.expectRevert("Cannot cancel");
+        registry.cancelIntent(id);
+    }
+
+    function test_CannotCancelClaimedOrForeignIntent() public {
+        bytes32 id = _create();
+        vm.prank(other);
+        vm.expectRevert("Not intent creator");
+        registry.cancelIntent(id);
+        _register(solver);
+        vm.prank(solver);
+        registry.executeIntent(id);
+        vm.prank(user);
+        vm.expectRevert("Cannot cancel");
+        registry.cancelIntent(id);
+    }
+
+    function test_CannotClaimExpiredOrTwiceOrPaused() public {
+        bytes32 id = _create();
+        _register(solver);
+        registry.pause();
+        vm.prank(solver);
+        vm.expectRevert();
+        registry.executeIntent(id);
+        registry.unpause();
+        vm.startPrank(solver);
+        registry.executeIntent(id);
+        vm.expectRevert("Intent not executable");
+        registry.executeIntent(id);
+        vm.stopPrank();
+        bytes32 late = _create();
+        vm.warp(block.timestamp + 2 hours);
+        vm.prank(solver);
+        vm.expectRevert("Intent not executable");
+        registry.executeIntent(late);
+    }
+
+    function test_ClaimedWorkCanFinishWhilePaused() public {
+        bytes32 id = _claimed();
+        registry.pause();
+        vm.prank(solver);
+        registry.completeIntent{value: PAY}(id, "");
+        assertEq(recipient.balance, PAY);
+    }
+
+    function test_CreateRejectsBadInput() public {
+        IIntent.IntentParams memory p = _params(recipient, PAY, REWARD);
+        vm.startPrank(user);
+        vm.expectRevert("Reward mismatch");
+        registry.createIntent{value: REWARD + 1}(p);
+        p.data = "";
+        vm.expectRevert("Invalid payment data");
+        registry.createIntent{value: REWARD}(p);
+        vm.expectRevert("Invalid recipient");
+        registry.createIntent{value: REWARD}(_params(address(0), PAY, REWARD));
+        vm.expectRevert("Invalid recipient");
+        registry.createIntent{value: REWARD}(_params(address(registry), PAY, REWARD));
+        vm.expectRevert("Invalid amount");
+        registry.createIntent{value: REWARD}(_params(recipient, 0, REWARD));
+        vm.expectRevert("Invalid intent parameters");
+        registry.createIntent(_params(recipient, PAY, 0));
+    }
+
+    function test_RegisterRules() public {
+        vm.startPrank(solver);
         vm.expectRevert("Insufficient stake");
-        registry.registerSolver{value: 0.05 ether}();
-        vm.stopPrank();
-    }
-    
-    function testCannotRegisterTwice() public {
-        vm.startPrank(solver1);
+        registry.registerSolver{value: 0.99 ether}();
         registry.registerSolver{value: 1 ether}();
-        
         vm.expectRevert("Already registered");
         registry.registerSolver{value: 1 ether}();
+    }
+
+    function test_RejectingCreatorCannotBlockSolver() public {
+        Rejector creator = new Rejector(registry);
+        bytes32 id = creator.create{value: REWARD}(_params(recipient, PAY, REWARD));
+        _register(solver);
+        vm.startPrank(solver);
+        registry.executeIntent(id);
+        registry.failIntent(id, "x");
+        registry.deregisterSolver();
         vm.stopPrank();
+        assertEq(registry.pendingRewards(address(creator)), REWARD + 0.1 ether);
+        creator.collect();
+        assertEq(address(creator).balance, REWARD + 0.1 ether);
+        assertEq(address(registry).balance, 0);
     }
-    
-    function testUnregisterSolver() public {
-        // Register first
-        vm.startPrank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        
-        uint256 balanceBefore = solver1.balance;
-        registry.unregisterSolver();
-        uint256 balanceAfter = solver1.balance;
-        
+
+    function test_RecipientCannotReenter() public {
+        Reenterer r = new Reenterer(registry);
+        r.register{value: 1 ether}();
+        vm.prank(user);
+        bytes32 id = registry.createIntent{value: REWARD}(_params(address(r), PAY, REWARD));
+        r.run{value: PAY}(id);
+        assertTrue(r.blocked());
+        assertEq(registry.pendingRewards(address(r)), REWARD);
+    }
+
+    function test_Erc20Reward() public {
+        MockUSDC token = new MockUSDC();
+        registry.addSupportedToken(address(token));
+        deal(address(token), user, 100);
+        IIntent.IntentParams memory p = _params(recipient, PAY, 60);
+        p.rewardToken = address(token);
+        vm.startPrank(user);
+        token.approve(address(registry), 60);
+        bytes32 id = registry.createIntent(p);
         vm.stopPrank();
-        
-        (bool isActive,,,) = registry.solvers(solver1);
-        assertFalse(isActive);
-        assertEq(balanceAfter - balanceBefore, 1 ether);
+        _register(solver);
+        vm.startPrank(solver);
+        registry.executeIntent(id);
+        registry.completeIntent{value: PAY}(id, "");
+        assertEq(token.balanceOf(solver), 60);
     }
-    
-    // ============ Intent Creation Tests ============
-    
-    function testCreateIntent() public {
-        vm.startPrank(user1);
-        
-        vm.expectEmit(true, true, false, true);
-        emit IntentCreated(
-            bytes32(0), // Will be computed
-            user1,
-            "Send 1 ETH to 0x123",
-            0.1 ether
-        );
-        
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH to 0x123",
-            0.1 ether
-        );
-        
+
+    function test_AdminIsOwnerOnly() public {
+        vm.startPrank(user);
+        vm.expectRevert();
+        registry.pause();
+        vm.expectRevert();
+        registry.addSupportedToken(address(1));
+    }
+
+    function testFuzz_BalanceAlwaysCoversLiabilities(uint96 pay, uint96 reward, bool fails) public {
+        pay = uint96(bound(pay, 1, 10 ether));
+        reward = uint96(bound(reward, 1, 10 ether));
+        vm.prank(user);
+        bytes32 id = registry.createIntent{value: reward}(_params(recipient, pay, reward));
+        _register(solver);
+        vm.startPrank(solver);
+        registry.executeIntent(id);
+        if (fails) registry.failIntent(id, "x");
+        else registry.completeIntent{value: pay}(id, "");
         vm.stopPrank();
-        
-        (
-            bytes32 id,
-            address creator,
-            string memory description,
-            ,
-            uint256 reward,
-            ,
-            uint8 status,
-            ,
-            ,
-        ) = registry.getIntent(intentId);
-        
-        assertEq(id, intentId);
-        assertEq(creator, user1);
-        assertEq(description, "Send 1 ETH to 0x123");
-        assertEq(reward, 0.1 ether);
-        assertEq(status, 0); // Pending
-    }
-    
-    function testCannotCreateIntentWithInsufficientReward() public {
-        vm.startPrank(user1);
-        vm.expectRevert("Reward too low");
-        registry.createIntent{value: 0.0001 ether}(
-            "Send 1 ETH",
-            0.0001 ether
-        );
-        vm.stopPrank();
-    }
-    
-    function testCannotCreateIntentWithMismatchedValue() public {
-        vm.startPrank(user1);
-        vm.expectRevert("Value mismatch");
-        registry.createIntent{value: 0.05 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        vm.stopPrank();
-    }
-    
-    function testCannotCreateEmptyIntent() public {
-        vm.startPrank(user1);
-        vm.expectRevert("Empty description");
-        registry.createIntent{value: 0.1 ether}("", 0.1 ether);
-        vm.stopPrank();
-    }
-    
-    // ============ Intent Claiming Tests ============
-    
-    function testClaimIntent() public {
-        // Register solver
-        vm.prank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        
-        // Create intent
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        // Claim intent
-        vm.prank(solver1);
-        vm.expectEmit(true, true, false, false);
-        emit IntentClaimed(intentId, solver1);
-        registry.claimIntent(intentId);
-        
-        (,,,,,, uint8 status, address solver,,) = registry.getIntent(intentId);
-        assertEq(status, 1); // Claimed
-        assertEq(solver, solver1);
-    }
-    
-    function testCannotClaimIfNotRegistered() public {
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(solver1);
-        vm.expectRevert("Not registered solver");
-        registry.claimIntent(intentId);
-    }
-    
-    function testCannotClaimAlreadyClaimedIntent() public {
-        // Register solvers
-        vm.prank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        vm.prank(solver2);
-        registry.registerSolver{value: 1 ether}();
-        
-        // Create and claim intent
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(solver1);
-        registry.claimIntent(intentId);
-        
-        // Try to claim again
-        vm.prank(solver2);
-        vm.expectRevert("Not pending");
-        registry.claimIntent(intentId);
-    }
-    
-    // ============ Intent Completion Tests ============
-    
-    function testCompleteIntent() public {
-        // Setup
-        vm.prank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(solver1);
-        registry.claimIntent(intentId);
-        
-        // Complete
-        uint256 balanceBefore = solver1.balance;
-        
-        vm.prank(solver1);
-        vm.expectEmit(true, true, false, true);
-        emit IntentCompleted(intentId, solver1, "0x123");
-        registry.completeIntent(intentId, "0x123");
-        
-        uint256 balanceAfter = solver1.balance;
-        
-        (,,,,,, uint8 status,,,) = registry.getIntent(intentId);
-        assertEq(status, 2); // Completed
-        assertEq(balanceAfter - balanceBefore, 0.1 ether);
-    }
-    
-    function testCannotCompleteUnclaimedIntent() public {
-        vm.prank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(solver1);
-        vm.expectRevert("Not claimed");
-        registry.completeIntent(intentId, "0x123");
-    }
-    
-    function testCannotCompleteOtherSolversIntent() public {
-        // Register both solvers
-        vm.prank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        vm.prank(solver2);
-        registry.registerSolver{value: 1 ether}();
-        
-        // Create and claim with solver1
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(solver1);
-        registry.claimIntent(intentId);
-        
-        // Try to complete with solver2
-        vm.prank(solver2);
-        vm.expectRevert("Not your intent");
-        registry.completeIntent(intentId, "0x123");
-    }
-    
-    // ============ Intent Cancellation Tests ============
-    
-    function testCancelIntent() public {
-        vm.startPrank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        uint256 balanceBefore = user1.balance;
-        registry.cancelIntent(intentId);
-        uint256 balanceAfter = user1.balance;
-        
-        vm.stopPrank();
-        
-        (,,,,,, uint8 status,,,) = registry.getIntent(intentId);
-        assertEq(status, 4); // Cancelled
-        assertEq(balanceAfter - balanceBefore, 0.1 ether);
-    }
-    
-    function testCannotCancelOthersIntent() public {
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(user2);
-        vm.expectRevert("Not creator");
-        registry.cancelIntent(intentId);
-    }
-    
-    function testCannotCancelClaimedIntent() public {
-        vm.prank(solver1);
-        registry.registerSolver{value: 1 ether}();
-        
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: 0.1 ether}(
-            "Send 1 ETH",
-            0.1 ether
-        );
-        
-        vm.prank(solver1);
-        registry.claimIntent(intentId);
-        
-        vm.prank(user1);
-        vm.expectRevert("Not pending");
-        registry.cancelIntent(intentId);
-    }
-    
-    // ============ Getter Tests ============
-    
-    function testGetAllIntentIds() public {
-        vm.startPrank(user1);
-        bytes32 id1 = registry.createIntent{value: 0.1 ether}("Intent 1", 0.1 ether);
-        bytes32 id2 = registry.createIntent{value: 0.1 ether}("Intent 2", 0.1 ether);
-        bytes32 id3 = registry.createIntent{value: 0.1 ether}("Intent 3", 0.1 ether);
-        vm.stopPrank();
-        
-        bytes32[] memory ids = registry.getAllIntentIds();
-        assertEq(ids.length, 3);
-        assertEq(ids[0], id1);
-        assertEq(ids[1], id2);
-        assertEq(ids[2], id3);
-    }
-    
-    // ============ Fuzz Tests ============
-    
-    function testFuzzCreateIntent(uint256 reward) public {
-        vm.assume(reward >= MIN_REWARD && reward <= 100 ether);
-        
-        vm.deal(user1, reward);
-        vm.prank(user1);
-        bytes32 intentId = registry.createIntent{value: reward}(
-            "Fuzz test intent",
-            reward
-        );
-        
-        (,,, , uint256 actualReward,,,,, ) = registry.getIntent(intentId);
-        assertEq(actualReward, reward);
-    }
-    
-    function testFuzzSolverStake(uint256 stake) public {
-        vm.assume(stake >= MIN_STAKE && stake <= 1000 ether);
-        
-        vm.deal(solver1, stake);
-        vm.prank(solver1);
-        registry.registerSolver{value: stake}();
-        
-        (, uint256 actualStake,,) = registry.solvers(solver1);
-        assertEq(actualStake, stake);
+        assertEq(address(registry).balance, registry.pendingRewards(solver) + registry.getSolverInfo(solver).stake);
+        assertEq(recipient.balance, fails ? 0 : pay);
     }
 }

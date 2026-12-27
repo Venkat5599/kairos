@@ -95,7 +95,7 @@ contract IntentRouter is Ownable {
         bytes calldata intentData
     ) internal pure returns (RouteType) {
         // Simple heuristic: check data length and patterns
-        if (intentData.length == 0) return RouteType.Direct;
+        if (intentData.length < 4) return RouteType.Direct;
 
         // Check for cross-chain indicators (simplified)
         bytes4 selector = bytes4(intentData[:4]);
@@ -114,12 +114,11 @@ contract IntentRouter is Ownable {
     /**
      * @notice Calculate execution path
      * @param routeType Type of route
-     * @param intentData Intent data
      * @return path Array of addresses in execution path
      */
     function _calculatePath(
         RouteType routeType,
-        bytes calldata intentData
+        bytes calldata
     ) internal pure returns (address[] memory path) {
         // Path calculation for routing optimization
         // Returns empty path array as actual routing is handled by solver bots

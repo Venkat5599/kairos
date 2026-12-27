@@ -69,17 +69,13 @@ library IntentLib {
     }
 
     /**
-     * @notice Calculate solver reward with reputation bonus
-     * @param baseReward Base reward amount
-     * @param reputation Solver reputation score
-     * @return uint256 Final reward amount
+     * @notice Decode the payment an intent asks for
+     * @param data abi.encode(address recipient, uint256 amount)
      */
-    function calculateReward(
-        uint256 baseReward,
-        uint256 reputation
-    ) internal pure returns (uint256) {
-        // 1% bonus per 100 reputation points, max 20% bonus
-        uint256 bonus = (reputation / 100) > 20 ? 20 : (reputation / 100);
-        return baseReward + (baseReward * bonus / 100);
+    function decodePayment(
+        bytes memory data
+    ) internal pure returns (address recipient, uint256 amount) {
+        require(data.length == 64, "Invalid payment data");
+        return abi.decode(data, (address, uint256));
     }
 }

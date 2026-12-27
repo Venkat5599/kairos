@@ -8,12 +8,14 @@ import {ReentrancyGuard} from "openzeppelin-contracts/contracts/utils/Reentrancy
 import {Pausable} from "openzeppelin-contracts/contracts/utils/Pausable.sol";
 import {Ownable} from "openzeppelin-contracts/contracts/access/Ownable.sol";
 import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
+import {Address} from "openzeppelin-contracts/contracts/utils/Address.sol";
 import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
 
 /**
  * @title IntentRegistry
- * @notice Core contract for managing user intents
- * @dev Stores intents, manages lifecycle, and coordinates with solvers
+ * @notice Escrows a reward for a native-token payment and pays it to the solver that makes the payment
+ * @dev `data` is abi.encode(address recipient, uint256 amount). completeIntent forwards the payment
+ *      itself, so an intent can only be Completed if its recipient was paid. `description` is display text.
  */
 contract IntentRegistry is IIntent, ISolver, ReentrancyGuard, Pausable, Ownable {
     using IntentLib for IIntent.Intent;
@@ -30,6 +32,15 @@ contract IntentRegistry is IIntent, ISolver, ReentrancyGuard, Pausable, Ownable 
     bytes32[] public intentIds;
     uint256 public constant MIN_STAKE = 1 ether;
     uint256 public constant SLASH_AMOUNT = 0.1 ether;
+    /// @notice How long after the deadline a claimed intent stays with its solver
+    uint256 public constant GRACE_PERIOD = 10 minutes;
+    uint256 private constant REFUND_GAS = 50_000;
+
+    /// @notice Intents a solver has claimed and not yet finished
+    mapping(address => uint256) public activeClaims;
+
+    event IntentReclaimed(bytes32 indexed intentId, address indexed creator, address indexed solver);
+    event RefundCredited(address indexed account, uint256 amount);
 
     // Modifiers
     modifier onlyActiveSolver() {
@@ -55,10 +66,13 @@ contract IntentRegistry is IIntent, ISolver, ReentrancyGuard, Pausable, Ownable 
         IntentParams calldata params
     ) external payable whenNotPaused returns (bytes32 intentId) {
         require(params.validateIntentParams(), "Invalid intent parameters");
+        (address recipient, uint256 amount) = IntentLib.decodePayment(params.data);
+        require(recipient != address(0) && recipient != address(this), "Invalid recipient");
+        require(amount > 0, "Invalid amount");
 
         // Handle native token (address(0)) or ERC20 token
         if (params.rewardToken == address(0)) {
-            require(msg.value >= params.reward, "Insufficient reward");
+            require(msg.value == params.reward, "Reward mismatch");
         } else {
             require(supportedTokens[params.rewardToken], "Token not supported");
             require(msg.value == 0, "Do not send native token with ERC20 intent");
@@ -104,100 +118,120 @@ contract IntentRegistry is IIntent, ISolver, ReentrancyGuard, Pausable, Ownable 
     ) external onlyActiveSolver whenNotPaused intentExists(intentId) {
         Intent storage intent = intents[intentId];
         require(intent.isExecutable(), "Intent not executable");
+        require(solvers[msg.sender].stake >= SLASH_AMOUNT, "Stake too low");
 
         intent.status = IntentStatus.Executing;
         intent.solver = msg.sender;
+        activeClaims[msg.sender]++;
 
         emit IntentExecuting(intentId, msg.sender);
     }
 
     /**
-     * @notice Mark intent as completed
+     * @notice Pay the recipient and earn the reward, in one transaction
      * @param intentId Intent identifier
-     * @param result Execution result data
+     * @param result Optional solver note, emitted in the event
      */
     function completeIntent(
         bytes32 intentId,
         bytes calldata result
-    ) external onlyActiveSolver whenNotPaused nonReentrant intentExists(intentId) {
+    ) external payable onlyActiveSolver nonReentrant intentExists(intentId) {
         Intent storage intent = intents[intentId];
         require(intent.status == IntentStatus.Executing, "Intent not executing");
         require(intent.solver == msg.sender, "Not the assigned solver");
+        (address recipient, uint256 amount) = IntentLib.decodePayment(intent.data);
+        require(msg.value == amount, "Wrong payment amount");
 
         intent.status = IntentStatus.Completed;
         intent.executedAt = block.timestamp;
-
-        // Calculate reward with reputation bonus
-        uint256 reward = IntentLib.calculateReward(
-            intent.reward,
-            solvers[msg.sender].reputation
-        );
-
-        // Transfer reward based on token type
-        if (intent.rewardToken == address(0)) {
-            // Native token reward
-            pendingRewards[msg.sender] += reward;
-        } else {
-            // ERC20 token reward - transfer directly to solver
-            IERC20(intent.rewardToken).safeTransfer(msg.sender, reward);
-        }
-
+        activeClaims[msg.sender]--;
         solvers[msg.sender].totalExecuted++;
         solvers[msg.sender].reputation += 10;
+
+        if (intent.rewardToken == address(0)) {
+            pendingRewards[msg.sender] += intent.reward;
+        } else {
+            IERC20(intent.rewardToken).safeTransfer(msg.sender, intent.reward);
+        }
+        Address.sendValue(payable(recipient), amount);
 
         emit IntentCompleted(intentId, msg.sender, result);
     }
 
     /**
-     * @notice Mark intent as failed
+     * @notice Give up on a claimed intent. The creator gets the reward back plus the solver's penalty
      * @param intentId Intent identifier
      * @param reason Failure reason
      */
     function failIntent(
         bytes32 intentId,
         string calldata reason
-    ) external onlyActiveSolver intentExists(intentId) {
+    ) external onlyActiveSolver nonReentrant intentExists(intentId) {
         Intent storage intent = intents[intentId];
         require(intent.status == IntentStatus.Executing, "Intent not executing");
         require(intent.solver == msg.sender, "Not the assigned solver");
-
-        intent.status = IntentStatus.Failed;
-        intent.solver = address(0);
-
-        solvers[msg.sender].totalFailed++;
-
-        // Slash solver stake for failure
-        if (solvers[msg.sender].stake >= SLASH_AMOUNT) {
-            solvers[msg.sender].stake -= SLASH_AMOUNT;
-            emit SolverSlashed(msg.sender, SLASH_AMOUNT, reason);
-        }
-
-        emit IntentFailed(intentId, msg.sender, reason);
+        _failAndRefund(intentId, intent, reason);
     }
 
     /**
-     * @notice Cancel an intent (only creator)
+     * @notice Take back an intent whose solver never finished it
+     * @param intentId Intent identifier
+     */
+    function reclaimIntent(bytes32 intentId) external nonReentrant intentExists(intentId) {
+        Intent storage intent = intents[intentId];
+        require(intent.creator == msg.sender, "Not intent creator");
+        require(intent.status == IntentStatus.Executing, "Intent not executing");
+        require(block.timestamp > intent.deadline + GRACE_PERIOD, "Solver still has time");
+        address solver = intent.solver;
+        _failAndRefund(intentId, intent, "Solver timed out");
+        emit IntentReclaimed(intentId, msg.sender, solver);
+    }
+
+    /**
+     * @notice Cancel an unclaimed intent and get the whole reward back. Works while paused
      * @param intentId Intent to cancel
      */
-    function cancelIntent(
-        bytes32 intentId
-    ) external whenNotPaused nonReentrant intentExists(intentId) {
+    function cancelIntent(bytes32 intentId) external nonReentrant intentExists(intentId) {
         Intent storage intent = intents[intentId];
         require(intent.creator == msg.sender, "Not intent creator");
         require(intent.status == IntentStatus.Pending, "Cannot cancel");
 
         intent.status = IntentStatus.Cancelled;
-
-        // Refund reward to creator based on token type
-        if (intent.rewardToken == address(0)) {
-            // Native token refund
-            payable(msg.sender).transfer(intent.reward);
-        } else {
-            // ERC20 token refund
-            IERC20(intent.rewardToken).safeTransfer(msg.sender, intent.reward);
-        }
+        _refund(intent, 0);
 
         emit IntentCancelled(intentId, msg.sender);
+    }
+
+    function _failAndRefund(bytes32 intentId, Intent storage intent, string memory reason) private {
+        address solver = intent.solver;
+        intent.status = IntentStatus.Failed;
+        activeClaims[solver]--;
+
+        SolverInfo storage info = solvers[solver];
+        info.totalFailed++;
+        uint256 penalty = info.stake < SLASH_AMOUNT ? info.stake : SLASH_AMOUNT;
+        info.stake -= penalty;
+        if (penalty > 0) emit SolverSlashed(solver, penalty, reason);
+
+        _refund(intent, penalty);
+        emit IntentFailed(intentId, solver, reason);
+    }
+
+    /// @dev Native refunds that a contract creator rejects are credited, so it cannot block its solver.
+    function _refund(Intent storage intent, uint256 extra) private {
+        uint256 amount = extra;
+        if (intent.rewardToken == address(0)) {
+            amount += intent.reward;
+        } else {
+            IERC20(intent.rewardToken).safeTransfer(intent.creator, intent.reward);
+        }
+        if (amount == 0) return;
+        address creator = intent.creator;
+        (bool sent, ) = payable(creator).call{value: amount, gas: REFUND_GAS}("");
+        if (!sent) {
+            pendingRewards[creator] += amount;
+            emit RefundCredited(creator, amount);
+        }
     }
 
     /**
@@ -225,28 +259,26 @@ contract IntentRegistry is IIntent, ISolver, ReentrancyGuard, Pausable, Ownable 
      */
     function deregisterSolver() external override nonReentrant {
         require(solvers[msg.sender].isActive, "Not registered");
+        require(activeClaims[msg.sender] == 0, "Finish claimed intents first");
 
-        solvers[msg.sender].isActive = false;
-
-        // Return stake
         uint256 stake = solvers[msg.sender].stake;
-        if (stake > 0) {
-            payable(msg.sender).transfer(stake);
-        }
+        solvers[msg.sender].isActive = false;
+        solvers[msg.sender].stake = 0;
+        if (stake > 0) Address.sendValue(payable(msg.sender), stake);
 
         emit SolverDeregistered(msg.sender);
     }
 
     /**
      * @notice Claim accumulated rewards
-     * @param intentId Intent identifier (unused, for interface compatibility)
+     * @dev The intent id argument is unused and kept for interface compatibility
      */
-    function claimReward(bytes32 intentId) external override nonReentrant {
+    function claimReward(bytes32) external override nonReentrant {
         uint256 reward = pendingRewards[msg.sender];
         require(reward > 0, "No rewards to claim");
 
         pendingRewards[msg.sender] = 0;
-        payable(msg.sender).transfer(reward);
+        Address.sendValue(payable(msg.sender), reward);
 
         emit RewardClaimed(msg.sender, reward);
     }
