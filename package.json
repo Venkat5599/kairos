@@ -12,7 +12,8 @@
     "start": "npm start -w packages/frontend",
     "solver": "npm run start:dev -w packages/solver-bot",
     "test": "npm test -w packages/frontend -w packages/solver-bot",
-    "contracts:test": "cd packages/contracts && forge test"
+    "contracts:test": "cd packages/contracts && forge test",
+    "verify:live": "node scripts/verify-live.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
