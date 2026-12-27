@@ -69,3 +69,6 @@ packages/indexer/db/
 .next/
 .cache/
 *.tsbuildinfo
+
+# Public frontend settings, no secrets
+!packages/frontend/.env
